@@ -13,7 +13,7 @@ Modul Go `freepi-bridge` (go 1.24): proxy OpenAI-compatible + dashboard multi-ak
 | Aturan failover | `main.go:545` `classify`, `:563` `pick` | 401/402/403/409/429 = refused; 5xx opt-in; network tidak pernah |
 | Alur login vendor | `freepi.go` | `StartConnect`, `StartDevice`, `Consent`, `Poll`, `ResetSessions` |
 | Akun + default | `accounts.go` | `upsert` by `sub`; `saveStore` tmp+rename 0600; impor token legacy sekali |
-| Toggle runtime | `settings.go` | `failover`, `failover_5xx`; kunci absent tetap default |
+| Mode akun | `settings.go` | `mode`: off / failover / loadbalance + `failover_5xx`; payload lama `failover:bool` masih dipetakan |
 | JWT helper | `store.go` | `jwtExp`/`jwtSub` tanpa verifikasi; `randomID` |
 | Kredit akun | `usage.go` | `GET /me`, cache 60 detik; gagal = catatan, bukan fatal |
 | Dashboard | `web/dash.html` | Di-embed via `//go:embed web/*.html`; tanpa auth |
