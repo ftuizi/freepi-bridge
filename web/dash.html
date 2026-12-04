@@ -124,6 +124,10 @@
   .opts { padding: 16px 18px; display: flex; gap: 18px; flex-wrap: wrap; align-items: center; }
   label.check { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--dim); }
   label.check input { accent-color: var(--accent); }
+  select {
+    font: inherit; font-size: 13px; padding: 6px 9px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--surface-2); color: var(--text);
+  }
 
   /* models */
   .models { padding: 6px 18px 14px; }
@@ -143,7 +147,7 @@
   <header>
     <div class="brand">
       <h1>free-pi bridge</h1>
-      <span>{{len .Accounts}} akun · failover {{if .Failover}}aktif{{else}}mati{{end}}</span>
+      <span>{{len .Accounts}} akun · mode {{.Mode}}</span>
     </div>
     <a href="/dashboard">refresh</a>
   </header>
@@ -261,8 +265,12 @@
     <h2>Opsi</h2>
     <div class="panel opts">
       <label class="check">
-        <input type="checkbox" id="fo" {{if .Failover}}checked{{end}}>
-        failover antar akun (401/402/403/409/429)
+        mode
+        <select id="mode">
+          <option value="off" {{if eq .Mode "off"}}selected{{end}}>off — hanya akun sesuai kunci</option>
+          <option value="failover" {{if eq .Mode "failover"}}selected{{end}}>failover — pindah kalau akun ditolak</option>
+          <option value="loadbalance" {{if eq .Mode "loadbalance"}}selected{{end}}>loadbalance — sebar rata ke semua akun</option>
+        </select>
       </label>
       <label class="check">
         <input type="checkbox" id="fo5xx" {{if .Failover5xx}}checked{{end}}>
@@ -407,7 +415,7 @@ async function saveSettings() {
   const res = await fetch("/api/settings", {
     method: "POST", headers: {"content-type": "application/json"},
     body: JSON.stringify({
-      failover: document.getElementById("fo").checked,
+      mode: document.getElementById("mode").value,
       failover_5xx: document.getElementById("fo5xx").checked
     })
   });

@@ -9,14 +9,34 @@ import (
 	"time"
 )
 
+// Account selection modes. Rotation/load-balancing across a router's own
+// connections is still the router's business — this only decides what THIS
+// bridge does with the accounts it holds.
+const (
+	ModeOff         = "off"         // only the account whose key was sent
+	ModeFailover    = "failover"    // that account first, others only if it refuses
+	ModeLoadBalance = "loadbalance" // round-robin over all accounts, others as fallback
+)
+
+var modes = []string{ModeOff, ModeFailover, ModeLoadBalance}
+
+func validMode(m string) bool {
+	for _, x := range modes {
+		if x == m {
+			return true
+		}
+	}
+	return false
+}
+
 // Settings are runtime knobs the dashboard can flip. They live in their own
 // small file so toggling does not rewrite the accounts (and their tokens).
 type Settings struct {
-	Failover    bool `json:"failover"`
-	Failover5xx bool `json:"failover_5xx"` // opt-in: a vendor 5xx may mean "model dead", not "account refused"
+	Mode        string `json:"mode"`
+	Failover5xx bool   `json:"failover_5xx"` // opt-in: a vendor 5xx may mean "model dead", not "account refused"
 }
 
-func defaultSettings() Settings { return Settings{Failover: true} }
+func defaultSettings() Settings { return Settings{Mode: ModeFailover} }
 
 func loadSettings(path string) (Settings, error) {
 	b, err := os.ReadFile(path)
@@ -26,14 +46,29 @@ func loadSettings(path string) (Settings, error) {
 	if err != nil {
 		return defaultSettings(), err
 	}
-	// Absent keys keep their defaults; only the ones present are overridden.
+	s := defaultSettings()
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(b, &raw); err != nil {
-		return defaultSettings(), err
+		return s, err
 	}
-	s := defaultSettings()
-	if v, ok := raw["failover"]; ok {
-		_ = json.Unmarshal(v, &s.Failover)
+	if v, ok := raw["mode"]; ok {
+		var m string
+		if json.Unmarshal(v, &m) == nil && validMode(m) {
+			s.Mode = m
+		}
+	}
+	// Legacy: settings written before modes existed only had `failover`.
+	if _, hasMode := raw["mode"]; !hasMode {
+		if v, ok := raw["failover"]; ok {
+			var on bool
+			if json.Unmarshal(v, &on) == nil {
+				if on {
+					s.Mode = ModeFailover
+				} else {
+					s.Mode = ModeOff
+				}
+			}
+		}
 	}
 	if v, ok := raw["failover_5xx"]; ok {
 		_ = json.Unmarshal(v, &s.Failover5xx)

@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,7 +36,7 @@ type Config struct {
 	Password      string
 	PublicBase    string // base URL advertised to routers (dashboard copies this)
 	SettingsFile  string
-	Failover      bool // env seed for settings.json on first start
+	Mode          string // env seed for settings.json on first start
 }
 
 func envOr(k, def string) string {
@@ -56,7 +57,7 @@ func loadConfig() Config {
 		LegacyTokens:  envOr("FP_TOKEN_FILE", filepath.Join(dir, "token.json")),
 		PublicBase:    os.Getenv("FP_PUBLIC_BASE"),
 		SettingsFile:  envOr("FP_SETTINGS_FILE", filepath.Join(dir, "settings.json")),
-		Failover:      envOr("FP_FAILOVER", "1") != "0",
+		Mode:          envOr("FP_MODE", envOr("FP_FAILOVER", "1")),
 	}
 	def.Port = atoi(envOr("FP_PORT", "8901"), 8901)
 	flag.StringVar(&def.Bind, "bind", def.Bind, "listen address")
@@ -65,6 +66,14 @@ func loadConfig() Config {
 	flag.StringVar(&def.AccountsFile, "accounts-file", def.AccountsFile, "accounts store")
 	flag.StringVar(&def.PublicBase, "public-base", def.PublicBase, "base URL advertised to routers")
 	flag.Parse()
+	if def.Mode == "1" || def.Mode == "" {
+		def.Mode = ModeFailover
+	} else if def.Mode == "0" {
+		def.Mode = ModeOff
+	}
+	if !validMode(def.Mode) {
+		def.Mode = ModeFailover
+	}
 	if def.PublicBase == "" {
 		def.PublicBase = fmt.Sprintf("http://localhost:%d/v1", def.Port)
 	}
@@ -108,6 +117,7 @@ type Server struct {
 
 	attempts attemptLog
 	usage    usageCache
+	lbSeq    uint64
 
 	mu       sync.Mutex
 	sessions map[string]time.Time
@@ -192,7 +202,6 @@ type AccountView struct {
 	LastCode  int
 	LastError string
 	LastAt    string
-	Failover  bool
 
 	Credits   int64
 	Allowance int64
@@ -210,7 +219,7 @@ type pageData struct {
 	Accounts    []AccountView
 	Models      []Model
 	Error       string
-	Failover    bool
+	Mode        string
 	Failover5xx bool
 }
 
@@ -227,10 +236,10 @@ func (s *Server) data(forceUsage bool) pageData {
 	}
 	set, _ := s.settings()
 	states := s.attempts.snapshot()
-	d.Failover, d.Failover5xx = set.Failover, set.Failover5xx
+	d.Mode, d.Failover5xx = set.Mode, set.Failover5xx
 	for _, a := range st.Accounts {
 		v := AccountView{ID: a.ID, Label: a.Label, Sub: a.Sub, Default: a.ID == defID,
-			APIKey: a.Token, Base: s.accountBase(a.ID), Failover: set.Failover}
+			APIKey: a.Token, Base: s.accountBase(a.ID)}
 		if exp, ok := jwtExp(a.Token); ok {
 			v.Expires = exp.Format("2006-01-02 15:04 MST")
 			v.DaysLeft = int(time.Until(exp).Hours() / 24)
@@ -575,18 +584,36 @@ func (s *Server) pick(st *Store, key, wantID string) ([]*Account, int, string) {
 	if byTok == nil {
 		return nil, 401, "free-pi bridge: send an account api key (copy it from the dashboard)"
 	}
-	first := byTok
-	out := []*Account{first}
 	set, err := s.settings()
-	if err != nil || !set.Failover {
-		return out, 0, ""
+	if err != nil {
+		set = defaultSettings()
 	}
+	switch set.Mode {
+	case ModeOff:
+		return []*Account{byTok}, 0, ""
+	case ModeLoadBalance:
+		return s.chainFrom(st, s.nextAccount(st)), 0, ""
+	default: // failover
+		return s.chainFrom(st, byTok), 0, ""
+	}
+}
+
+// nextAccount returns where the round-robin currently points.
+func (s *Server) nextAccount(st *Store) *Account {
+	n := atomic.AddUint64(&s.lbSeq, 1) - 1
+	return &st.Accounts[int(n%uint64(len(st.Accounts)))]
+}
+
+// chainFrom puts first at the front and appends every other account in
+// registration order, so a refusal still falls through to a working account.
+func (s *Server) chainFrom(st *Store, first *Account) []*Account {
+	out := []*Account{first}
 	for i := range st.Accounts {
 		if st.Accounts[i].ID != first.ID {
 			out = append(out, &st.Accounts[i])
 		}
 	}
-	return out, 0, ""
+	return out
 }
 
 func (s *Server) upstreamRequest(r *http.Request, acc *Account, path string, body []byte) (*http.Response, error) {
@@ -765,15 +792,26 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost {
 		var body struct {
-			Failover    *bool `json:"failover"`
-			Failover5xx *bool `json:"failover_5xx"`
+			Mode        *string `json:"mode"`
+			Failover    *bool   `json:"failover"` // legacy alias
+			Failover5xx *bool   `json:"failover_5xx"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&body); err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
-		if body.Failover != nil {
-			set.Failover = *body.Failover
+		if body.Mode != nil {
+			if !validMode(*body.Mode) {
+				writeJSON(w, 400, map[string]string{"error": "mode must be off, failover or loadbalance"})
+				return
+			}
+			set.Mode = *body.Mode
+		} else if body.Failover != nil {
+			if *body.Failover {
+				set.Mode = ModeFailover
+			} else {
+				set.Mode = ModeOff
+			}
 		}
 		if body.Failover5xx != nil {
 			set.Failover5xx = *body.Failover5xx
@@ -782,7 +820,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
-		log.Printf("settings: failover=%v failover_5xx=%v", set.Failover, set.Failover5xx)
+		log.Printf("settings: mode=%s failover_5xx=%v", set.Mode, set.Failover5xx)
 	}
 	writeJSON(w, 200, map[string]any{"settings": set, "attempts": s.attempts.snapshot()})
 }
@@ -852,17 +890,19 @@ func main() {
 	}
 	if _, statErr := os.Stat(cfg.SettingsFile); errors.Is(statErr, os.ErrNotExist) {
 		set = defaultSettings()
-		set.Failover = cfg.Failover
+		set.Mode = cfg.Mode
 		if err := saveSettings(cfg.SettingsFile, set); err != nil {
 			log.Fatalf("settings: %v", err)
 		}
 	}
 	addr := net.JoinHostPort(cfg.Bind, strconv.Itoa(cfg.Port))
-	log.Printf("free-pi bridge on http://%s  accounts: %d  failover: %v  dashboard: no auth",
-		addr, len(st.Accounts), set.Failover)
+	log.Printf("free-pi bridge on http://%s  accounts: %d  mode: %s  dashboard: no auth",
+		addr, len(st.Accounts), set.Mode)
 	log.Printf("advertised base URL: %s   accounts file: %s", cfg.PublicBase, cfg.AccountsFile)
 	err = http.ListenAndServe(addr, NewServer(cfg).routes())
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 }
+
+// MARKER-TEST

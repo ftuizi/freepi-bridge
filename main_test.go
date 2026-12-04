@@ -119,20 +119,96 @@ func TestSettingsDefaultAndToggle(t *testing.T) {
 	cfg := tempCfg(t)
 	s := NewServer(cfg)
 	set, err := s.settings()
-	if err != nil || !set.Failover || set.Failover5xx {
+	if err != nil || set.Mode != ModeFailover || set.Failover5xx {
 		t.Fatalf("defaults: %+v err=%v", set, err)
 	}
-	off := false
 	on := true
 	rec := httptest.NewRecorder()
-	body, _ := json.Marshal(map[string]any{"failover": off, "failover_5xx": on})
+	body, _ := json.Marshal(map[string]any{"mode": ModeLoadBalance, "failover_5xx": on})
 	s.handleSettings(rec, httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(string(body))))
 	if rec.Code != 200 {
 		t.Fatalf("post: %d %s", rec.Code, rec.Body.String())
 	}
 	set, _ = s.settings()
-	if set.Failover || !set.Failover5xx {
-		t.Fatalf("toggle not persisted: %+v", set)
+	if set.Mode != ModeLoadBalance || !set.Failover5xx {
+		t.Fatalf("mode not persisted: %+v", set)
+	}
+
+	// Legacy payload written by older dashboards: {"failover": false}.
+	rec = httptest.NewRecorder()
+	s.handleSettings(rec, httptest.NewRequest(http.MethodPost, "/api/settings",
+		strings.NewReader(`{"failover":false}`)))
+	if rec.Code != 200 {
+		t.Fatalf("legacy post: %d %s", rec.Code, rec.Body.String())
+	}
+	if set, _ = s.settings(); set.Mode != ModeOff {
+		t.Fatalf("legacy failover:false -> %q, want off", set.Mode)
+	}
+
+	// Bad mode is rejected, not silently coerced.
+	rec = httptest.NewRecorder()
+	s.handleSettings(rec, httptest.NewRequest(http.MethodPost, "/api/settings",
+		strings.NewReader(`{"mode":"banana"}`)))
+	if rec.Code != 400 {
+		t.Fatalf("invalid mode accepted: %d", rec.Code)
+	}
+}
+
+// Loadbalance: requests are spread round-robin over all accounts, and the
+// starting account still falls through to the others when it refuses.
+func TestLoadBalanceSpread(t *testing.T) {
+	cfg := tempCfg(t)
+	tokA := fakeJWT("sub-a", time.Now().Add(time.Hour).Unix())
+	tokB := fakeJWT("sub-b", time.Now().Add(time.Hour).Unix())
+	seedAccounts(t, cfg, Account{Label: "A", Sub: "sub-a", Token: tokA},
+		Account{Label: "B", Sub: "sub-b", Token: tokB})
+	if err := saveSettings(cfg.SettingsFile, Settings{Mode: ModeLoadBalance}); err != nil {
+		t.Fatal(err)
+	}
+	up := fakeUpstream(t, map[string]int{tokA: 200, tokB: 200})
+	cfg.UpstreamBase = up.URL
+	s := NewServer(cfg)
+	idA := s.mustAccountID(t, "sub-a")
+	idB := s.mustAccountID(t, "sub-b")
+
+	seen := map[string]int{}
+	for i := 0; i < 6; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+		req.Header.Set("authorization", "Bearer "+tokA) // key no longer decides in loadbalance
+		rec := httptest.NewRecorder()
+		s.handleV1(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("req %d: %d %s", i, rec.Code, rec.Body.String())
+		}
+		seen[rec.Header().Get("x-bridge-account")]++
+	}
+	if seen[idA] != 3 || seen[idB] != 3 {
+		t.Fatalf("loadbalance not spread evenly: %+v", seen)
+	}
+}
+
+// In loadbalance a refusing account still falls through to the next one.
+func TestLoadBalanceKeepsFallback(t *testing.T) {
+	cfg := tempCfg(t)
+	tokA := fakeJWT("sub-a", time.Now().Add(time.Hour).Unix())
+	tokB := fakeJWT("sub-b", time.Now().Add(time.Hour).Unix())
+	seedAccounts(t, cfg, Account{Label: "A", Sub: "sub-a", Token: tokA},
+		Account{Label: "B", Sub: "sub-b", Token: tokB})
+	if err := saveSettings(cfg.SettingsFile, Settings{Mode: ModeLoadBalance, Failover5xx: false}); err != nil {
+		t.Fatal(err)
+	}
+	up := fakeUpstream(t, map[string]int{tokA: 429, tokB: 200})
+	cfg.UpstreamBase = up.URL
+	s := NewServer(cfg)
+
+	for i := 0; i < 4; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+		req.Header.Set("authorization", "Bearer "+tokA)
+		rec := httptest.NewRecorder()
+		s.handleV1(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("req %d: %d (every request should land on the working account)", i, rec.Code)
+		}
 	}
 }
 
@@ -171,7 +247,7 @@ func TestFailoverDisabledPassesRefusal(t *testing.T) {
 	tokB := fakeJWT("sub-b", time.Now().Add(time.Hour).Unix())
 	seedAccounts(t, cfg, Account{Label: "A", Sub: "sub-a", Token: tokA},
 		Account{Label: "B", Sub: "sub-b", Token: tokB})
-	if err := saveSettings(cfg.SettingsFile, Settings{Failover: false}); err != nil {
+	if err := saveSettings(cfg.SettingsFile, Settings{Mode: ModeOff}); err != nil {
 		t.Fatal(err)
 	}
 	up := fakeUpstream(t, map[string]int{tokA: 429, tokB: 200})
