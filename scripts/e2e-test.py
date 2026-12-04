@@ -204,12 +204,47 @@ except Exception as e:
 if before is not None:
     # spend something between the two reads, the counter must move
     # pin the spend to this account, otherwise loadbalance sends it elsewhere
-    req(f"/a/{aid}/v1/chat/completions", {"model": "deepseek-v4.1-flash",
-        "messages": [{"role": "user", "content": "spend credits please"}], "max_tokens": 20},
-        sid="e2e-credit", key=accts[0]["token"])
+    for i in range(3):
+        req(f"/a/{aid}/v1/chat/completions", {"model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": f"spend credits {i} " + "x" * 400}], "max_tokens": 40},
+            sid=f"e2e-credit-{i}", key=accts[0]["token"])
+    time.sleep(3)
     st, b3, h, _ = req(f"/api/accounts/{aid}/usage")
     after = json.loads(b3)["remaining_credits_today"]
     rec("credits move with usage", after < before, f"{before} -> {after}")
+
+# 13b. vision capability must be advertised false and images rejected locally
+st, b, h, _ = req("/v1/models")
+try:
+    m0 = json.loads(b)["data"][0]
+    rec("models advertise vision:false",
+        m0["capabilities"]["vision"] is False and m0["supports_vision"] is False,
+        f"caps={m0['capabilities']}")
+except Exception as e:
+    rec("models advertise vision:false", False, e)
+
+img_body = {"model": "deepseek-v4.1-flash", "max_tokens": 5, "messages": [{"role": "user", "content": [
+    {"type": "text", "text": "what is this"},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]}]}
+t0 = time.time()
+st, b, h, _ = req("/v1/chat/completions", img_body, sid="e2e-vision")
+dt = time.time() - t0
+code = ""
+try:
+    code = json.loads(b)["error"]["code"]
+except Exception:
+    pass
+rec("image input rejected locally", st == 400 and code == "image_input_not_allowed" and dt < 1.0,
+    f"{st} code={code} {dt:.3f}s")
+
+st, b, h, _ = req("/v1/chat/completions", {"model": "text/ds41", "max_tokens": 80,
+    "messages": [{"role": "user", "content": "Reply with exactly: ALIAS-OK"}]}, sid="e2e-alias")
+try:
+    d = json.loads(b)
+    rec("text/ alias forwards real model", st == 200 and "ALIAS-OK" in (d["choices"][0]["message"]["content"] or ""),
+        f"{st} served={d.get('model')}")
+except Exception as e:
+    rec("text/ alias forwards real model", False, f"{st} {e}")
 
 # 14. health + settings
 st, b, h, _ = req("/health")

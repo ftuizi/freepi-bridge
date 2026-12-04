@@ -531,3 +531,113 @@ func TestSessionIDPerAccount(t *testing.T) {
 		t.Fatalf("not uuid-shaped: %q", a)
 	}
 }
+
+// Free-pi refuses images at account level, so the bridge must say so locally —
+// with a machine-readable code a harness can branch on.
+func TestImageInputRejectedLocally(t *testing.T) {
+	cfg := tempCfg(t)
+	tok := fakeJWT("sub-a", time.Now().Add(time.Hour).Unix())
+	seedAccounts(t, cfg, Account{Label: "A", Sub: "sub-a", Token: tok})
+	up := fakeUpstream(t, map[string]int{tok: 200})
+	cfg.UpstreamBase = up.URL
+	s := NewServer(cfg)
+
+	body := `{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":[` +
+		`{"type":"text","text":"what is this"},` +
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	s.handleV1(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("image accepted: %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Error.Code != "image_input_not_allowed" {
+		t.Fatalf("code = %q", out.Error.Code)
+	}
+
+	// Text-only body still goes through.
+	rec = httptest.NewRecorder()
+	s.handleV1(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code == 400 {
+		t.Fatalf("text request rejected: %s", rec.Body.String())
+	}
+}
+
+// /v1/models must advertise the truth so a harness can skip images up front.
+func TestModelsAdvertiseCapabilities(t *testing.T) {
+	m := modelsJSON(false)
+	data := m["data"].([]map[string]any)
+	if len(data) == 0 {
+		t.Fatal("empty catalog")
+	}
+	caps := data[0]["capabilities"].(map[string]bool)
+	if caps["vision"] {
+		t.Fatal("vision advertised while free tier refuses it")
+	}
+	if data[0]["supports_vision"] != false {
+		t.Fatal("supports_vision must be false")
+	}
+	arch := data[0]["architecture"].(map[string]any)
+	if mods := arch["input_modalities"].([]string); len(mods) != 1 || mods[0] != "text" {
+		t.Fatalf("input_modalities = %v", mods)
+	}
+	if caps["tools"] != true {
+		t.Fatal("tools should be advertised")
+	}
+	if modelsJSON(true)["data"].([]map[string]any)[0]["capabilities"].(map[string]bool)["vision"] != true {
+		t.Fatal("AllowImages should flip vision to true")
+	}
+}
+
+// `text/<model>` alias: text-only id for harnesses that trust capability
+// metadata, forwarded upstream as the real model.
+func TestTextAliasRewritesModel(t *testing.T) {
+	cfg := tempCfg(t)
+	tok := fakeJWT("sub-a", time.Now().Add(time.Hour).Unix())
+	seedAccounts(t, cfg, Account{Label: "A", Sub: "sub-a", Token: tok})
+
+	var seen string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var probe struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&probe)
+		seen = probe.Model
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer up.Close()
+	cfg.UpstreamBase = up.URL
+	s := NewServer(cfg)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"text/deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	s.handleV1(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("code %d %s", rec.Code, rec.Body.String())
+	}
+	if seen != "deepseek-v4.1-flash" {
+		t.Fatalf("upstream got model %q, want deepseek-v4.1-flash", seen)
+	}
+}
+
+func TestOpaqueTextAlias(t *testing.T) {
+	if got := resolveTextAlias("text/ds41"); got != "deepseek-v4.1-flash" {
+		t.Fatalf("opaque alias -> %q", got)
+	}
+	if got := resolveTextAlias("text/glm-5.3-flash"); got != "glm-5.3-flash" {
+		t.Fatalf("passthrough alias -> %q", got)
+	}
+}

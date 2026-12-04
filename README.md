@@ -207,6 +207,32 @@ menjangkau port bridge — itu urusan setup router, bukan binary ini.
 | `POST /a/<id>/v1/*` | Bearer JWT akun itu | akun dipin, tanpa failover |
 | `GET /health` | – | liveness + jumlah akun |
 
+## Vision / image input
+
+Free-pi menolak input gambar di level akun, bukan model: `403
+{"code":"image_input_not_allowed","message":"image input is not available for
+this account"}` — berlaku untuk semua model free. Bridge memberi tiga sinyal
+supaya harness tahu sebelum/ tanpa membakar request:
+
+1. **Katalog jujur.** `GET /v1/models` menyertakan
+   `capabilities.vision=false` (+ `supports_vision:false`, `input_modalities:
+   ["text"]`, `architecture.input_modalities: ["text"]`) untuk semua model.
+2. **Gagal cepat.** Request yang membawa part gambar dijawab lokal
+   `400 {"error":{"code":"image_input_not_allowed"}}` dalam <1 ms, tanpa
+   menyentuh free-pi dan tanpa memakai kredit. Harness bisa baca `code` itu.
+3. **Alias khusus teks yang opaque**: `text/ds41`, `text/glm53`, `text/hy4`,
+   `text/ling31`, `text/ling30`, `text/solar4`, `text/qwen37`, `text/oss20b`,
+   `text/ds4`, `text/ds41q`. Alias ini diteruskan ke model aslinya tapi tidak
+   mengandung nama model yang dikenal router, jadi router yang menebak
+   kemampuan dari nama (9router melakukannya) akan memakai entri katalog →
+   `vision=false`. 9router bahkan otomatis membuang part gambar untuk model-id
+   seperti ini (diuji: request bergambar dibalas 200 dengan jawaban teks).
+   Sebaliknya `freepi/deepseek-v4.1-flash` tetap tampil `vision=true` di 9router
+   karena 9router punya matriks kemampuan sendiri untuk nama model itu.
+
+Kalau akun nanti dapat vision, set `FP_ALLOW_IMAGES=1` → katalog berubah jadi
+`vision=true` dan part gambar diteruskan apa adanya.
+
 ## Model free vs premium (probe 2026-12-04, akun uji)
 
 Free: `deepseek-v4.1-flash` (upstream `deepseek-v4.1-flash-1017`, text+image,

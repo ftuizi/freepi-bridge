@@ -36,6 +36,7 @@ type Config struct {
 	Password      string
 	PublicBase    string // base URL advertised to routers (dashboard copies this)
 	SettingsFile  string
+	AllowImages   bool   // pass image input through instead of rejecting it locally
 	Mode          string // env seed for settings.json on first start
 }
 
@@ -57,6 +58,7 @@ func loadConfig() Config {
 		LegacyTokens:  envOr("FP_TOKEN_FILE", filepath.Join(dir, "token.json")),
 		PublicBase:    os.Getenv("FP_PUBLIC_BASE"),
 		SettingsFile:  envOr("FP_SETTINGS_FILE", filepath.Join(dir, "settings.json")),
+		AllowImages:   envOr("FP_ALLOW_IMAGES", "0") == "1",
 		Mode:          envOr("FP_MODE", envOr("FP_FAILOVER", "1")),
 	}
 	def.Port = atoi(envOr("FP_PORT", "8901"), 8901)
@@ -522,11 +524,24 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 
 // ---- OpenAI-compatible surface ----
 
-func modelsJSON() map[string]any {
+// modelsJSON advertises what the free tier can actually do. Free-pi answers
+// image input with 403 image_input_not_allowed (account-level, every model), so
+// vision is declared false here; harnesses that read capabilities skip images
+// instead of sending them and eating a 403.
+func modelsJSON(allowImages bool) map[string]any {
 	data := make([]map[string]any, 0, len(models))
 	for _, m := range models {
-		data = append(data, map[string]any{"id": m.ID, "object": "model",
-			"owned_by": "free-pi", "name": m.Name, "context_length": m.Context})
+		data = append(data, map[string]any{
+			"id": m.ID, "object": "model", "owned_by": "free-pi", "name": m.Name,
+			"context_length": m.Context,
+			"capabilities": map[string]bool{
+				"vision": allowImages, "tools": true, "reasoning": m.Reasoning,
+			},
+			// OpenRouter / LiteLLM / 9router-compatible spellings of the same fact
+			"input_modalities": []string{"text"},
+			"architecture":     map[string]any{"input_modalities": []string{"text"}, "output_modalities": []string{"text"}},
+			"supports_vision":  allowImages,
+		})
 	}
 	return map[string]any{"object": "list", "data": data}
 }
@@ -669,6 +684,28 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// `text/<model>` is the text-only alias: a harness (or a router that
+	// carries its own capability matrix) can pick an id that never claims
+	// vision, while the bridge forwards the real model id upstream.
+	if id := modelInBody(body); strings.HasPrefix(id, "text/") {
+		body, err = rewriteModel(body, resolveTextAlias(id))
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": "bad model field: " + err.Error()})
+			return
+		}
+	}
+
+	// Free-pi refuses image input at account level (403 image_input_not_allowed),
+	// so answer locally: a harness gets a deterministic 400 code instead of
+	// spending a request to learn the same thing from a 403.
+	if !s.cfg.AllowImages && hasImageInput(body) {
+		writeJSON(w, 400, map[string]any{"error": map[string]any{
+			"message": "free-pi free tier accepts text only; send no image parts (set FP_ALLOW_IMAGES=1 to forward anyway)",
+			"code":    "image_input_not_allowed",
+			"type":    "invalid_request_error"}})
+		return
+	}
+
 	candidates, status, msg := s.pick(st, bearer(r), wantID, conversationKey(r, body))
 	if status != 0 {
 		writeJSON(w, status, map[string]any{"error": map[string]string{
@@ -679,7 +716,7 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request) {
 	// Catalog is static: the vendor has no /v1/models.
 	if strings.TrimSuffix(path, "/") == "/v1/models" {
 		w.Header().Set("x-bridge-account", candidates[0].ID)
-		writeJSON(w, 200, modelsJSON())
+		writeJSON(w, 200, modelsJSON(s.cfg.AllowImages))
 		return
 	}
 
@@ -916,3 +953,88 @@ func main() {
 }
 
 // MARKER-TEST
+
+// hasImageInput reports whether a chat request carries any image part, whatever
+// the client called it (OpenAI image_url, Responses input_image, bare image).
+func hasImageInput(body []byte) bool {
+	if len(body) == 0 || !bytes.Contains(body, []byte(`"image`)) && !bytes.Contains(body, []byte(`"input_image"`)) {
+		return false
+	}
+	var payload struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return false
+	}
+	for _, msg := range payload.Messages {
+		if len(msg.Content) == 0 || msg.Content[0] != '[' {
+			continue
+		}
+		var parts []map[string]json.RawMessage
+		if json.Unmarshal(msg.Content, &parts) != nil {
+			continue
+		}
+		for _, p := range parts {
+			var kind string
+			if v, ok := p["type"]; ok {
+				_ = json.Unmarshal(v, &kind)
+			}
+			switch kind {
+			case "image_url", "input_image", "image":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// modelInBody pulls just the model id out of a chat request.
+func modelInBody(body []byte) string {
+	var probe struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(body, &probe) != nil {
+		return ""
+	}
+	return probe.Model
+}
+
+// rewriteModel swaps the model id while leaving everything else intact.
+func rewriteModel(body []byte, model string) ([]byte, error) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	repl, err := json.Marshal(model)
+	if err != nil {
+		return nil, err
+	}
+	payload["model"] = repl
+	return json.Marshal(payload)
+}
+
+// textAliases are opaque ids: routers that infer capabilities from the model
+// name (9router does substring matching against its own matrix) would otherwise
+// keep advertising vision. Opaque names fall back to the catalog entry, which
+// says vision:false.
+var textAliases = map[string]string{
+	"text/ds41":   "deepseek-v4.1-flash",
+	"text/ds4":    "deepseek-v4-flash",
+	"text/ds41q":  "deepseek-v4.1-flash-600tps",
+	"text/glm53":  "glm-5.3-flash",
+	"text/hy4":    "hy4-flash",
+	"text/ling31": "ling-3.1-flash",
+	"text/ling30": "ling-3.0-flash",
+	"text/solar4": "solar-mini-4",
+	"text/qwen37": "qwen3.7-flash",
+	"text/oss20b": "gpt-oss-20b",
+}
+
+func resolveTextAlias(id string) string {
+	if real, ok := textAliases[id]; ok {
+		return real
+	}
+	return strings.TrimPrefix(id, "text/")
+}
