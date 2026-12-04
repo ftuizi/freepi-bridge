@@ -13,8 +13,9 @@ router / client -> :8901 (binary ini) -> https://api.freepi.ai
 ```
 
 Multi akun: tiap sign-in jadi satu entri di `accounts.json`. API key akun memilih
-akunnya sendiri dan `/a/<id>/v1` memin akun tanpa tebak-tebakan. **Bridge tidak merotasi/meload-balance** — itu urusan
-router: daftarkan satu connection per akun, atau pakai satu dengan failover lokal.
+akunnya sendiri, `/a/<id>/v1` memin akun tanpa tebak-tebakan, dan ada tiga mode
+pemilihan akun (lihat bawah). Rotasi antar connection router tetap urusan router;
+mode di sini cuma soal apa yang dilakukan bridge dengan akun yang dipegangnya.
 
 ## Multi akun
 
@@ -39,6 +40,26 @@ tanda "kredit tidak terbaca" dan sisanya tetap jalan.
 Contoh balasan: `{"allowance_credits":4000,"remaining_credits_today":3988,
 "cap_usd_today":0.3,"remaining_usd_today":0.299096,"tier":"new",
 "refill_at":"2026-12-05T00:00:00.000Z"}`
+
+## Mode pemilihan akun
+
+`settings.json` → `mode` (dashboard: dropdown "mode"):
+
+| Mode | Perilaku |
+|---|---|
+| `off` | hanya akun yang kuncinya dikirim, tidak pernah pindah |
+| `failover` (default) | akun itu dulu; pindah ke akun lain kalau ia menolak |
+| `loadbalance` | **round-robin** semua akun; akun yang menolak dilewati ke berikutnya |
+
+`loadbalance` menyebar request rata (counter atomic per proses), jadi `x-bridge-account`
+di response akan berganti-ganti antar akun. Akun yang di-pin lewat `/a/<id>/v1`
+tetap satu akun — tidak pernah ikut disebar.
+
+```bash
+POST /api/settings {"mode":"loadbalance","failover_5xx":false}
+```
+
+Payload lama `{"failover":true|false}` masih diterima (true → `failover`, false → `off`).
 
 ## Failover: kapan jalan, kapan TIDAK
 
@@ -97,7 +118,8 @@ batasi lewat firewall — jangan taruh langsung di internet.
 | `FP_UPSTREAM` | `-upstream` | `https://api.freepi.ai` |
 | `FP_ACCOUNTS_FILE` | `-accounts-file` | `~/.free-pi-bridge/accounts.json` |
 | `FP_SETTINGS_FILE` | – | `~/.free-pi-bridge/settings.json` |
-| `FP_FAILOVER` | – | `1` (seed `settings.json` saat pertama start) |
+| `FP_MODE` | – | `failover` (seed `settings.json` saat pertama start; `off`/`failover`/`loadbalance`) |
+| `FP_FAILOVER` | – | `1`/`0` — alias lama untuk `FP_MODE` |
 | `FP_TOKEN_FILE` | – | `~/.free-pi-bridge/token.json` (impor legacy, sekali) |
 | `FP_PUBLIC_BASE` | `-public-base` | `http://localhost:<port>/v1` |
 | `FP_CLIENT_VERSION` | – | `0.6.30` |
@@ -149,7 +171,7 @@ menjangkau port bridge — itu urusan setup router, bukan binary ini.
 | `GET /api/accounts/<id>/usage` | – | status kredit akun (paksa ambil ulang) |
 | `POST /api/accounts/<id>/reset` | – | reset sesi akun itu |
 | `DELETE /api/accounts/<id>` | – | hapus akun |
-| `GET/POST /api/settings` | – | baca/ubah `failover`, `failover_5xx` |
+| `GET/POST /api/settings` | – | baca/ubah `mode` (off/failover/loadbalance), `failover_5xx` |
 | `GET /v1/models` | – | katalog (10 model free) |
 | `POST /v1/*` | Bearer JWT akun | akun dipilih dari token, failover sesuai settings |
 | `POST /a/<id>/v1/*` | Bearer JWT akun itu | akun dipin, tanpa failover |
