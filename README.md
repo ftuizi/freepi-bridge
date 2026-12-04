@@ -246,8 +246,26 @@ systemctl --user daemon-reload && systemctl --user enable --now free-pi-bridge
 ## Test
 
 ```bash
-go test ./...
+go test ./...                    # unit: 12 test, tanpa jaringan
+python3 scripts/e2e-test.py      # live end-to-end ke bridge yang sedang jalan
 ```
+
+`scripts/e2e-test.py` menembak `http://127.0.0.1:8901` (ubah `BASE`/`KEY` di
+atas file) dan mencetak tabel PASS/FAIL: auth, katalog, non-stream, SSE,
+tool_calls, semua model, konteks panjang, malformed body, route per akun,
+sticky vs spread, 8 request paralel, abort di tengah stream, kredit, health,
+settings. Hasil terakhir: **30/30 pass**.
+
+Catatan perilaku vendor yang ikut terukur:
+
+| Temuan | Detail |
+|---|---|
+| id model tak dikenal | tetap 200, dilayani `particle-ai/particle-1` — bridge tidak bisa mendeteksi typo |
+| `deepseek-v4.1-flash-600tps` | dilayani `particle-ai/particle-1` (bukan deepseek) |
+| model premium | 403 `needs premium credits` (pass-through apa adanya) |
+| burst paralel | sebagian 429 (rolling cap vendor), diteruskan apa adanya, bridge tetap sehat |
+| konteks 120k karakter | 200, `prompt_tokens` ≈ 28k |
+| latensi | non-stream 0.5–4.4s, TTFT stream 1–2s |
 
 Covers: JWT claim parse, upsert-by-sub, migrasi token legacy, klasifikasi
 401/403/429 vs 5xx vs error jaringan, failover 429→akun berikutnya, failover OFF,
