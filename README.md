@@ -51,9 +51,39 @@ Contoh balasan: `{"allowance_credits":4000,"remaining_credits_today":3988,
 | `failover` (default) | akun itu dulu; pindah ke akun lain kalau ia menolak |
 | `loadbalance` | **round-robin** semua akun; akun yang menolak dilewati ke berikutnya |
 
-`loadbalance` menyebar request rata (counter atomic per proses), jadi `x-bridge-account`
-di response akan berganti-ganti antar akun. Akun yang di-pin lewat `/a/<id>/v1`
-tetap satu akun — tidak pernah ikut disebar.
+`loadbalance` menyebar **percakapan**, bukan turn: request pertama sebuah
+percakapan memilih akun (round-robin), lalu percakapan itu menempel (sticky,
+TTL 30 menit). Akun yang di-pin lewat `/a/<id>/v1` tetap satu akun.
+
+### Kenapa harus sticky (temuan dari uji langsung)
+
+free-pi menyimpan registry sesi per **(akun, `x-session-id`)**. Dibuktikan ke
+`api.freepi.ai` dengan satu akun:
+
+| Uji | Hasil |
+|---|---|
+| 4 `x-session-id` berbeda | 200 semua |
+| `x-session-id` ke-5 | `409 concurrent_session` |
+| pakai ulang salah satu sid di atas | 200 (tidak makan slot baru) |
+| tanpa `x-session-id` | 200 (tidak dihitung) |
+
+Artinya pasangan (sub, session id) itu identitas percakapan bagi mereka. Kalau
+satu jendela percakapan dilayani dua akun berbeda, mereka bisa menandainya
+sebagai "This conversation belongs to another free-pi account. Sharing or
+rotating accounts isn't allowed" — dan memang itu yang terjadi sebelum sticky.
+
+Sinyal lain yang ikut terlihat: satu IP keluar, `user-agent`/`x-client-version`
+yang sama untuk semua akun, laporan device (timezone/locale), dan prompt cache
+global (di uji kami `cached_tokens` dari akun A terpakai oleh akun B, jadi
+konten prompt tidak dipakai sebagai pembeda).
+
+Mitigasi yang dipakai bridge:
+
+1. **`x-session-id` per akun**, diturunkan stabil dari `hostname + account id`
+   (`sessionIDForAccount`), jadi dua akun tidak pernah tampil dengan identitas
+   sesi yang sama.
+2. **Sticky conversation → akun** (`session.go`, TTL 30 menit): loadbalance
+   memindahkan beban antar percakapan, bukan di tengah percakapan.
 
 ```bash
 POST /api/settings {"mode":"loadbalance","failover_5xx":false}

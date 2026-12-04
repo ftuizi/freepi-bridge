@@ -117,6 +117,7 @@ type Server struct {
 
 	attempts attemptLog
 	usage    usageCache
+	stick    stickTable
 	lbSeq    uint64
 
 	mu       sync.Mutex
@@ -569,7 +570,7 @@ func classify(code int, failover5xx bool) attemptKind {
 // pick resolves who serves the request and, when failover is on, appends the
 // other accounts as fallbacks. Order is stable (chosen account first, then
 // registration order): picking/rotating accounts is the router's job, not ours.
-func (s *Server) pick(st *Store, key, wantID string) ([]*Account, int, string) {
+func (s *Server) pick(st *Store, key, wantID, convKey string) ([]*Account, int, string) {
 	byTok := st.byToken(key)
 	if wantID != "" {
 		acc := st.byID(wantID)
@@ -592,7 +593,16 @@ func (s *Server) pick(st *Store, key, wantID string) ([]*Account, int, string) {
 	case ModeOff:
 		return []*Account{byTok}, 0, ""
 	case ModeLoadBalance:
-		return s.chainFrom(st, s.nextAccount(st)), 0, ""
+		// Sticky: one conversation keeps one account, otherwise every turn
+		// could look like account rotation to the vendor.
+		if id, ok := s.stick.get(convKey); ok {
+			if acc := st.byID(id); acc != nil {
+				return s.chainFrom(st, acc), 0, ""
+			}
+		}
+		acc := s.nextAccount(st)
+		s.stick.put(convKey, acc.ID)
+		return s.chainFrom(st, acc), 0, ""
 	default: // failover
 		return s.chainFrom(st, byTok), 0, ""
 	}
@@ -634,7 +644,7 @@ func (s *Server) upstreamRequest(r *http.Request, acc *Account, path string, bod
 	req.Header.Set("authorization", "Bearer "+acc.Token)
 	req.Header.Set("user-agent", "free-pi-cli/"+s.cfg.ClientVersion)
 	req.Header.Set("x-client-version", s.cfg.ClientVersion)
-	req.Header.Set("x-session-id", s.up.SessionID)
+	req.Header.Set("x-session-id", sessionIDForAccount(acc.ID))
 	return (&http.Client{}).Do(req)
 }
 
@@ -653,7 +663,13 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
-	candidates, status, msg := s.pick(st, bearer(r), wantID)
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "read body: " + err.Error()})
+		return
+	}
+
+	candidates, status, msg := s.pick(st, bearer(r), wantID, conversationKey(r, body))
 	if status != 0 {
 		writeJSON(w, status, map[string]any{"error": map[string]string{
 			"message": msg, "code": "unauthorized"}})
@@ -664,12 +680,6 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSuffix(path, "/") == "/v1/models" {
 		w.Header().Set("x-bridge-account", candidates[0].ID)
 		writeJSON(w, 200, modelsJSON())
-		return
-	}
-
-	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
-	if err != nil {
-		writeJSON(w, 400, map[string]string{"error": "read body: " + err.Error()})
 		return
 	}
 

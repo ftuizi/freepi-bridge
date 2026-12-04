@@ -175,6 +175,9 @@ func TestLoadBalanceSpread(t *testing.T) {
 	for i := 0; i < 6; i++ {
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 		req.Header.Set("authorization", "Bearer "+tokA) // key no longer decides in loadbalance
+		// A fresh conversation each time: loadbalance spreads conversations,
+		// never turns inside one conversation (that would trip the vendor).
+		req.Header.Set("x-session-id", fakeJWT("conv", int64(1000+i)+time.Now().Unix()))
 		rec := httptest.NewRecorder()
 		s.handleV1(rec, req)
 		if rec.Code != 200 {
@@ -472,5 +475,59 @@ func TestUsageMeAndCache(t *testing.T) {
 	d := s.data(false)
 	if len(d.Accounts) != 1 || d.Accounts[0].Credits != 3988 || d.Accounts[0].CredPct != 99 {
 		t.Fatalf("dashboard usage = %+v", d.Accounts)
+	}
+}
+
+// A conversation stays on the account it started on, otherwise every turn looks
+// like account rotation to free-pi.
+func TestLoadBalanceIsStickyPerConversation(t *testing.T) {
+	cfg := tempCfg(t)
+	tokA := fakeJWT("sub-a", time.Now().Add(time.Hour).Unix())
+	tokB := fakeJWT("sub-b", time.Now().Add(time.Hour).Unix())
+	seedAccounts(t, cfg, Account{Label: "A", Sub: "sub-a", Token: tokA},
+		Account{Label: "B", Sub: "sub-b", Token: tokB})
+	if err := saveSettings(cfg.SettingsFile, Settings{Mode: ModeLoadBalance}); err != nil {
+		t.Fatal(err)
+	}
+	up := fakeUpstream(t, map[string]int{tokA: 200, tokB: 200})
+	cfg.UpstreamBase = up.URL
+	s := NewServer(cfg)
+
+	call := func(sid string) string {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+		req.Header.Set("authorization", "Bearer "+tokA)
+		req.Header.Set("x-session-id", sid)
+		rec := httptest.NewRecorder()
+		s.handleV1(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d %s", sid, rec.Code, rec.Body.String())
+		}
+		return rec.Header().Get("x-bridge-account")
+	}
+
+	one := call("conv-1")
+	for i := 0; i < 5; i++ {
+		if got := call("conv-1"); got != one {
+			t.Fatalf("conversation moved accounts: %q then %q", one, got)
+		}
+	}
+	two := call("conv-2")
+	if two == one {
+		t.Fatal("two conversations landed on the same account; loadbalance not spreading")
+	}
+}
+
+// Each account gets its own stable upstream session id — never shared.
+func TestSessionIDPerAccount(t *testing.T) {
+	a := sessionIDForAccount("acct-a")
+	b := sessionIDForAccount("acct-b")
+	if a == b {
+		t.Fatal("two accounts share one x-session-id")
+	}
+	if a != sessionIDForAccount("acct-a") {
+		t.Fatal("session id not stable for the same account")
+	}
+	if len(a) != 36 || a[8] != '-' || a[13] != '-' || a[18] != '-' || a[23] != '-' {
+		t.Fatalf("not uuid-shaped: %q", a)
 	}
 }
