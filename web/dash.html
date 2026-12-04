@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>free-pi bridge</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0d11;
+    --surface: #12151c;
+    --surface-2: #161a22;
+    --line: #222733;
+    --text: #e8eaf0;
+    --dim: #a3abbe;
+    --accent: #3b63d0;
+    --ok: #6fdc9f;
+    --warn: #ffb4bd;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 40px 22px 80px; }
+
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 28px; }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand h1 { font-size: 17px; font-weight: 600; margin: 0; letter-spacing: -.01em; }
+  .brand span { color: var(--dim); font-size: 12.5px; }
+  header a { color: var(--dim); font-size: 12.5px; text-decoration: none; }
+  header a:hover { color: var(--text); }
+
+  section { margin-bottom: 26px; }
+  h2 {
+    font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .1em;
+    color: var(--dim); margin: 0 0 10px 2px;
+  }
+
+  .panel {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+  }
+  .panel + .panel { margin-top: 10px; }
+
+  /* account rows */
+  .acct { padding: 16px 18px; }
+  .acct + .acct { border-top: 1px solid var(--line); }
+  .acct-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .acct-name { font-weight: 600; font-size: 14.5px; }
+  .tag {
+    font-size: 11.5px; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--line); color: var(--dim); white-space: nowrap;
+  }
+  .tag.default { color: #c3d2ff; border-color: #2b3c74; background: #131a2c; }
+  .tag.exp { }
+  .tag.exp.soon { color: var(--warn); border-color: #5d2731; background: #22151a; }
+  .tag.bad { color: var(--warn); border-color: #5d2731; background: #22151a; }
+  .acct-actions { margin-left: auto; display: flex; gap: 6px; }
+
+  .sub {
+    color: var(--dim); font-size: 12.5px; margin-top: 6px;
+    display: flex; gap: 14px; flex-wrap: wrap;
+  }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+
+  .cred { display: inline-flex; align-items: center; gap: 8px; }
+  .bar { width: 84px; height: 5px; border-radius: 999px; background: #202634; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--ok); border-radius: 999px; }
+  .bar.low i { background: var(--warn); }
+
+  .url-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .url-row code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px;
+    background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px;
+    padding: 5px 9px; color: #cfd6e6; word-break: break-all;
+  }
+
+  button {
+    font: inherit; font-size: 12.5px; cursor: pointer; border-radius: 8px; padding: 6px 11px;
+    border: 1px solid var(--line); background: var(--surface-2); color: var(--text);
+    transition: border-color .12s, background .12s;
+  }
+  button:hover { border-color: #31384a; background: #1a1f29; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover { background: #3255b8; border-color: #3255b8; }
+  button.link {
+    border: 0; background: none; color: var(--dim); padding: 2px 4px; font-size: 12px;
+  }
+  button.link:hover { color: var(--text); background: none; }
+
+  /* usage steps */
+  .steps { padding: 4px 18px 18px; }
+  .step { display: flex; gap: 12px; padding: 12px 0; }
+  .step + .step { border-top: 1px solid var(--line); }
+  .step-n {
+    flex: 0 0 22px; height: 22px; border-radius: 999px; background: var(--surface-2);
+    border: 1px solid var(--line); color: var(--dim); font-size: 11.5px;
+    display: grid; place-items: center; margin-top: 2px;
+  }
+  .step-body { flex: 1; min-width: 0; }
+  .step-title { font-size: 13.5px; }
+  .step-note { color: var(--dim); font-size: 12.5px; margin-top: 3px; }
+  .step code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px;
+    background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px; padding: 3px 8px;
+  }
+
+  /* login flow */
+  .login { padding: 16px 18px; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  input[type=text] {
+    font: inherit; font-size: 13px; padding: 7px 10px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--surface-2); color: var(--text); width: 180px;
+  }
+  input[type=text]::placeholder { color: #8a93a6; }
+  #flow { display: none; margin: 0 18px 16px; padding: 14px; border: 1px dashed var(--line); border-radius: 10px; }
+  #flow.on { display: block; }
+  .flow-grid { display: grid; grid-template-columns: 74px 1fr; gap: 7px 12px; font-size: 13px; }
+  .flow-grid dt { color: var(--dim); }
+  .flow-grid dd { margin: 0; min-width: 0; }
+  #flow-code { font-size: 15px; letter-spacing: .08em; }
+  .err { color: var(--warn); font-size: 12.5px; margin-top: 8px; }
+
+  /* settings */
+  .opts { padding: 16px 18px; display: flex; gap: 18px; flex-wrap: wrap; align-items: center; }
+  label.check { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--dim); }
+  label.check input { accent-color: var(--accent); }
+
+  /* models */
+  .models { padding: 6px 18px 14px; }
+  .model {
+    display: flex; align-items: baseline; gap: 10px; padding: 9px 0; font-size: 13px;
+    border-top: 1px solid var(--line);
+  }
+  .model:first-child { border-top: 0; }
+  .model .name { color: var(--dim); margin-left: auto; font-size: 12.5px; }
+  .model .ctx { color: #7d8698; font-size: 12px; }
+
+  .foot { color: #7d8698; font-size: 12px; margin-top: 4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>free-pi bridge</h1>
+      <span>{{len .Accounts}} akun · failover {{if .Failover}}aktif{{else}}mati{{end}}</span>
+    </div>
+    <a href="/dashboard">refresh</a>
+  </header>
+
+  <section>
+    <h2>Akun</h2>
+    {{if .Error}}<div class="panel"><div class="acct err">{{.Error}}</div></div>{{end}}
+    {{if .Accounts}}
+    <div class="panel">
+      {{range .Accounts}}
+      <div class="acct">
+        <div class="acct-head">
+          <span class="acct-name">{{.Label}}</span>
+          {{if .Default}}<span class="tag default">default</span>{{end}}
+          <span class="tag exp {{if lt .DaysLeft 7}}soon{{end}}">{{.DaysLeft}} hari</span>
+          {{if eq .LastKind "network"}}<span class="tag bad">jaringan error</span>
+          {{else if eq .LastKind "refused"}}<span class="tag bad">ditolak {{.LastCode}}</span>{{end}}
+          <span class="acct-actions">
+            <button onclick="toggleKey('{{.ID}}')" id="btn-{{.ID}}">lihat kunci</button>
+            <button class="primary" onclick="cpId(event,'key-{{.ID}}')">copy key</button>
+          </span>
+        </div>
+
+        <div class="sub">
+          <span>aktif sampai {{.Expires}}</span>
+          {{if .UsageErr}}
+            <span class="tag bad">kredit tidak terbaca</span>
+          {{else if .Allowance}}
+            <span class="cred">
+              <span class="bar {{if lt .CredPct 20}}low{{end}}"><i style="width:{{.CredPct}}%"></i></span>
+              <span>{{.Credits}} / {{.Allowance}} kredit hari ini</span>
+            </span>
+            {{if .Refill}}<span>isi ulang {{.Refill}}</span>{{end}}
+          {{end}}
+        </div>
+
+        <div class="url-row">
+          <code id="base-{{.ID}}">{{.Base}}</code>
+          <button class="link" onclick="cpId(event,'base-{{.ID}}')">copy</button>
+          <span class="mono" id="key-{{.ID}}" data-hidden="1" data-full="{{.APIKey}}" hidden></span>
+        </div>
+
+        <div class="url-row" style="gap:2px">
+          {{if not .Default}}<button class="link" onclick="acct('{{.ID}}','default')">jadikan default</button>{{end}}
+          <button class="link" onclick="acct('{{.ID}}','reset')">reset sesi</button>
+          <button class="link" onclick="del('{{.ID}}')">hapus</button>
+        </div>
+      </div>
+      {{end}}
+    </div>
+    {{else}}
+    <div class="panel"><div class="acct" style="color:var(--dim);font-size:13.5px">
+      Belum ada akun. Login dulu di bagian bawah.
+    </div></div>
+    {{end}}
+  </section>
+
+  <section>
+    <h2>Tambah akun</h2>
+    <div class="panel">
+      <div class="login">
+        <input type="text" id="label" placeholder="nama akun (opsional)">
+        <button class="primary" onclick="startFlow('connect')">Login browser</button>
+        <button onclick="startFlow('device')">Kode GitHub</button>
+      </div>
+      <div id="flow">
+        <div class="flow-grid">
+          <dt>Buka</dt><dd><a id="flow-url" href="#" target="_blank" rel="noreferrer"><code id="flow-url-text"></code></a></dd>
+          <dt>Kode</dt><dd><code id="flow-code"></code></dd>
+          <dt>Status</dt><dd style="color:var(--dim)" id="flow-status">menunggu persetujuan…</dd>
+        </div>
+        <div class="err" id="flow-err" style="display:none"></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Cara pakai di aplikasi AI</h2>
+    <div class="panel steps">
+      <div class="step">
+        <div class="step-n">1</div>
+        <div class="step-body">
+          <div class="step-title">Alamat server</div>
+          <div class="step-note">
+            <code id="publicbase">{{.PublicBase}}</code>
+            <button class="link" onclick="cpId(event,'publicbase')">copy</button>
+          </div>
+        </div>
+      </div>
+      <div class="step">
+        <div class="step-n">2</div>
+        <div class="step-body">
+          <div class="step-title">Kunci</div>
+          <div class="step-note">Tekan <strong>copy key</strong> di akun yang mau dipakai.</div>
+        </div>
+      </div>
+      <div class="step">
+        <div class="step-n">3</div>
+        <div class="step-body">
+          <div class="step-title">Model</div>
+          <div class="step-note">Contoh <code>deepseek-v4.1-flash</code>. Daftar lengkap di bawah.</div>
+        </div>
+      </div>
+      <div class="step">
+        <div class="step-n">4</div>
+        <div class="step-body">
+          <div class="step-title">Punya beberapa akun?</div>
+          <div class="step-note">Pakai alamat khusus akun itu (tombol copy di kartunya) kalau ingin akun tertentu.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Opsi</h2>
+    <div class="panel opts">
+      <label class="check">
+        <input type="checkbox" id="fo" {{if .Failover}}checked{{end}}>
+        failover antar akun (401/402/403/409/429)
+      </label>
+      <label class="check">
+        <input type="checkbox" id="fo5xx" {{if .Failover5xx}}checked{{end}}>
+        anggap 5xx = coba akun lain
+      </label>
+      <button onclick="saveSettings()">simpan</button>
+      <span class="foot" id="set-status"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Model gratis</h2>
+    <div class="panel models">
+      {{range .Models}}
+      <div class="model">
+        <span class="mono">{{.ID}}</span>
+        <span class="ctx">{{.Context}} token</span>
+        <span class="name">{{.Name}}</span>
+      </div>
+      {{end}}
+    </div>
+    <div class="foot">Model premium (deepseek-v4-pro, kimi-k3.1-pro, gpt-6.2-astra) butuh kredit berbayar.</div>
+  </section>
+</div>
+
+<script>
+// Copy that works outside a secure context too: navigator.clipboard is only
+// available on https/localhost, and the dashboard is often reached over plain
+// http://<lan-ip>, where that API is undefined.
+async function cpText(t) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(t); return true; } catch (e) {}
+  }
+  const ta = document.createElement("textarea");
+  ta.value = t;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.top = "-1000px";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, t.length);
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) {}
+  document.body.removeChild(ta);
+  if (!ok) window.prompt("Salin manual (Ctrl+C):", t);
+  return ok;
+}
+function flash(btn, text) {
+  if (!btn) return;
+  const old = btn.textContent;
+  btn.textContent = text;
+  setTimeout(() => { btn.textContent = old; }, 1400);
+}
+async function cpId(ev, id) {
+  const btn = ev && ev.currentTarget;
+  const el = document.getElementById(id);
+  const value = el.dataset.hidden === "1" ? el.dataset.full : el.textContent.trim();
+  const ok = await cpText(value);
+  flash(btn, ok ? "tersalin" : "gagal");
+}
+function toggleKey(id) {
+  const el = document.getElementById("key-" + id);
+  const btn = document.getElementById("btn-" + id);
+  const hidden = el.dataset.hidden === "1";
+  if (hidden) {
+    el.hidden = false;
+    el.textContent = el.dataset.full;
+    el.style.display = "block";
+    el.style.marginTop = "8px";
+    el.style.wordBreak = "break-all";
+    el.style.background = "#161a22";
+    el.style.border = "1px solid #222733";
+    el.style.borderRadius = "8px";
+    el.style.padding = "6px 9px";
+    btn.textContent = "sembunyikan";
+  } else {
+    el.hidden = true;
+    el.textContent = "";
+    btn.textContent = "lihat kunci";
+  }
+  el.dataset.hidden = hidden ? "0" : "1";
+}
+
+async function acct(id, action) {
+  const res = await fetch("/api/accounts/" + id + "/" + action, {method: "POST"});
+  const b = await res.json().catch(() => ({}));
+  if (!res.ok) { alert(b.error || ("HTTP " + res.status)); return; }
+  if (action === "reset") alert("sesi dibebaskan: " + (b.released ?? 0));
+  location.reload();
+}
+async function del(id) {
+  if (!confirm("Hapus akun ini?")) return;
+  const res = await fetch("/api/accounts/" + id, {method: "DELETE"});
+  const b = await res.json().catch(() => ({}));
+  if (!res.ok) { alert(b.error || ("HTTP " + res.status)); return; }
+  location.reload();
+}
+
+async function startFlow(mode) {
+  const flow = document.getElementById("flow");
+  const err = document.getElementById("flow-err");
+  err.style.display = "none";
+  const label = document.getElementById("label").value.trim();
+  const res = await fetch("/api/login/start", {
+    method: "POST", headers: {"content-type": "application/json"},
+    body: JSON.stringify({mode, label})
+  });
+  const b = await res.json().catch(() => ({}));
+  flow.classList.add("on");
+  if (!res.ok) {
+    err.textContent = b.error || ("HTTP " + res.status);
+    err.style.display = "block";
+    return;
+  }
+  document.getElementById("flow-url").href = b.url;
+  document.getElementById("flow-url-text").textContent = b.url;
+  document.getElementById("flow-code").textContent = b.code || "-";
+  document.getElementById("flow-status").textContent = "menunggu persetujuan…";
+  poll();
+}
+
+async function poll() {
+  const res = await fetch("/api/login/status");
+  const s = await res.json().catch(() => ({}));
+  if (s.status === "done") {
+    document.getElementById("flow-status").textContent = "berhasil — memuat ulang…";
+    setTimeout(() => location.reload(), 700);
+    return;
+  }
+  if (s.status === "error") {
+    const err = document.getElementById("flow-err");
+    err.textContent = s.error || "gagal";
+    err.style.display = "block";
+    document.getElementById("flow-status").textContent = "gagal";
+    return;
+  }
+  setTimeout(poll, 2000);
+}
+
+async function saveSettings() {
+  const res = await fetch("/api/settings", {
+    method: "POST", headers: {"content-type": "application/json"},
+    body: JSON.stringify({
+      failover: document.getElementById("fo").checked,
+      failover_5xx: document.getElementById("fo5xx").checked
+    })
+  });
+  const b = await res.json().catch(() => ({}));
+  const st = document.getElementById("set-status");
+  st.textContent = res.ok ? "tersimpan" : (b.error || ("HTTP " + res.status));
+}
+</script>
+</body>
+</html>

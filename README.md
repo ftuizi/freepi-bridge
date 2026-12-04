@@ -1,0 +1,218 @@
+# free-pi bridge (Go)
+
+Satu binary: **proxy OpenAI-compatible** untuk `api.freepi.ai` + **dashboard web**
+buat login/refresh-login. Integrasi ke 9router (atau router lain) sengaja manual —
+dashboard cuma kasih tahu base URL + API key yang harus ditempel di sana.
+
+```
+router / client -> :8901 (binary ini) -> https://api.freepi.ai
+ |-- GET  /v1/models            (dijawab lokal, vendor 404)
+ |-- POST /v1/chat/completions  (passthrough, SSE utuh, failover antar akun)
+ |-- POST /a/<id>/v1/*          (akun dipin, tanpa failover)
+ |-- GET  /dashboard            (login, akun, refresh login, opsi failover)
+```
+
+Multi akun: tiap sign-in jadi satu entri di `accounts.json`. API key akun memilih
+akunnya sendiri dan `/a/<id>/v1` memin akun tanpa tebak-tebakan. **Bridge tidak merotasi/meload-balance** — itu urusan
+router: daftarkan satu connection per akun, atau pakai satu dengan failover lokal.
+
+## Multi akun
+
+| Hal | Perilaku |
+|---|---|
+| tambah akun | dashboard → isi label → Login browser / Device code |
+| re-login akun sama | di-key by JWT `sub`, token lama di-refresh, tidak jadi duplikat |
+| hapus | tombol `hapus`; kalau yang dihapus default, default pindah ke akun pertama |
+| reset sesi | `POST /api/accounts/<id>/reset` → `/session/reset` (slot 4 sesi free-pi) |
+| storage | `accounts.json` (0600), `token.json` lama diimpor otomatis sekali |
+| status kredit | `GET /me` per akun (setara halaman dashboard free-pi), cache 60 detik |
+
+## Status kredit
+
+Tiap akun di dashboard menampilkan sisa kredit hari ini (`remaining_credits_today` /
+`allowance_credits`), jam isi ulang, dan tier — diambil dari `GET /me` milik akun
+itu (endpoint yang sama yang dipakai situs free-pi), bukan dihitung sendiri.
+Cache 60 detik supaya render halaman tidak nunggu jaringan; `?refresh=1` atau
+`GET /api/accounts/<id>/usage` memaksa ambil ulang. Kalau `/me` gagal, akun diberi
+tanda "kredit tidak terbaca" dan sisanya tetap jalan.
+
+Contoh balasan: `{"allowance_credits":4000,"remaining_credits_today":3988,
+"cap_usd_today":0.3,"remaining_usd_today":0.299096,"tier":"new",
+"refill_at":"2026-12-05T00:00:00.000Z"}`
+
+## Failover: kapan jalan, kapan TIDAK
+
+Aturannya sengaja konservatif supaya gangguan jaringan tidak salah dibaca sebagai
+"akun ditolak provider":
+
+| Kejadian | Dianggap | Failover? |
+|---|---|---|
+| 401 / 402 / 403 / 409 / 429 dari vendor | akun ditolak (`refused`) | ya, akun berikutnya |
+| 409 concurrent_session | slot penuh (`refused`) | ya + akun itu di-`/session/reset` dulu |
+| 5xx dari vendor | `vendor` (model mati dsb) | tidak, kecuali opsi `failover_5xx` dinyalakan |
+| 400 / 404 / 422 | `vendor` | tidak (salah request kita) |
+| DNS gagal / TCP reset / TLS / timeout | `network` | **tidak** — balas 502 `upstream_unreachable` |
+
+Response sukses menyertakan `x-bridge-account: <id>` supaya kelihatan akun mana
+yang melayani. Status per akun (`ok` / `refused` / `vendor` / `network` + jam)
+tampil di dashboard; disimpan di memori saja.
+
+Toggle: dashboard (checkbox `failover` dan `failover_5xx`) atau
+`POST /api/settings {"failover":false,"failover_5xx":true}` → `settings.json`.
+
+## Kenapa harus ada proxy
+
+`POST https://api.freepi.ai/v1/chat/completions` + `Authorization: Bearer <jwt>`
+sudah jalan tanpa proxy. Yang bikin 9router merah bukan key-nya:
+
+1. `GET /v1/models` di free-pi **404**. 9router memakai itu untuk tombol
+   test/validate, Import from `/models`, dan probe katalog → badge
+   `failed: Invalid API key or base URL`.
+2. CLI asli selalu kirim `x-client-version` + `x-session-id`; form node 9router
+   tidak punya field header dinamis.
+3. JWT free-pi hidup **90 hari** dan tidak ada endpoint refresh — tanpa bridge,
+   tiap 3 bulan connection harus di-`PUT` manual.
+
+Bridge menutup tiga hal itu tanpa menyentuh body request/response: katalog
+dijawab lokal, header ditempel, token dibaca ulang dari disk **tiap request**.
+
+## Build & run
+
+```bash
+cd free-pi-bridge
+go build -o freepi-bridge .
+./freepi-bridge            # listen 0.0.0.0:8901
+```
+
+Dashboard **tanpa auth**: siapa pun yang bisa menjangkau port bisa lihat JWT akun.
+Kalau port tidak di jaringan tepercaya, jalankan dengan `FP_BIND=127.0.0.1` atau
+batasi lewat firewall — jangan taruh langsung di internet.
+
+## Konfigurasi (env atau flag)
+
+| Env | Flag | Default |
+|---|---|---|
+| `FP_BIND` | `-bind` | `0.0.0.0` |
+| `FP_PORT` | `-port` | `8901` |
+| `FP_UPSTREAM` | `-upstream` | `https://api.freepi.ai` |
+| `FP_ACCOUNTS_FILE` | `-accounts-file` | `~/.free-pi-bridge/accounts.json` |
+| `FP_SETTINGS_FILE` | – | `~/.free-pi-bridge/settings.json` |
+| `FP_FAILOVER` | – | `1` (seed `settings.json` saat pertama start) |
+| `FP_TOKEN_FILE` | – | `~/.free-pi-bridge/token.json` (impor legacy, sekali) |
+| `FP_PUBLIC_BASE` | `-public-base` | `http://localhost:<port>/v1` |
+| `FP_CLIENT_VERSION` | – | `0.6.30` |
+
+## Alur login (reverse dari free-pi-cli 0.6.30)
+
+```
+connect (browser, GitHub/Google/email)
+  POST /auth/connect/start {consent_version,client}   header x-signin-exp: 1
+    -> session_id, poll_secret, confirm_code, connect_url
+  POST /auth/consent {session_id, consent_version:"4"}
+  user buka connect_url, cocokkan confirm_code, tekan Connect
+  POST /auth/connect/poll {session_id,poll_secret} -> {token:<jwt>}
+
+device (GitHub saja, tanpa browser)
+  POST /auth/github/device {poll_secret:true}
+  POST /auth/consent   POST /auth/token
+```
+
+JWT: HS256, `sub` = user id, `exp` = iat + 90 hari. Guest trial sekarang
+`guest_unavailable` (disabled), jadi login wajib.
+
+## Integrasi router (manual)
+
+Dashboard menampilkan base URL + API key. Di 9router:
+
+| Field | Nilai |
+|---|---|
+| tipe | `openai-compatible`, apiType `chat` |
+| baseUrl | URL yang dashboard tampilkan (`FP_PUBLIC_BASE`, default `http://localhost:8901/v1`) |
+| apiKey | JWT dari dashboard (tombol reveal/copy) |
+| model | daftarkan id dari tabel dashboard → ref jadi `<prefix>/deepseek-v4.1-flash` |
+
+Base URL **harus** berakhir `/v1`, bukan `/v1/chat/completions`. Bridge tidak
+mengurus jaringan: kalau router jalan di container/host lain, pastikan dia bisa
+menjangkau port bridge — itu urusan setup router, bukan binary ini.
+
+## Endpoint
+
+| Path | Auth | Fungsi |
+|---|---|---|
+| `GET /login`, `/logout` | – | redirect ke `/dashboard` (tidak ada sesi) |
+| `GET /dashboard` | – | daftar akun, status per akun, login, toggle failover |
+| `GET /api/status` | – | JSON: akun, settings, attempts, flow |
+| `POST /api/login/start` | – | mulai flow (`{"mode":"connect"|"device","label":"akun-2"}`) |
+| `GET /api/login/status` | – | polling status flow |
+| `GET /api/accounts` | – | list akun + default |
+| `POST /api/accounts/<id>/default` | – | jadikan default |
+| `GET /api/accounts/<id>/usage` | – | status kredit akun (paksa ambil ulang) |
+| `POST /api/accounts/<id>/reset` | – | reset sesi akun itu |
+| `DELETE /api/accounts/<id>` | – | hapus akun |
+| `GET/POST /api/settings` | – | baca/ubah `failover`, `failover_5xx` |
+| `GET /v1/models` | – | katalog (10 model free) |
+| `POST /v1/*` | Bearer JWT akun | akun dipilih dari token, failover sesuai settings |
+| `POST /a/<id>/v1/*` | Bearer JWT akun itu | akun dipin, tanpa failover |
+| `GET /health` | – | liveness + jumlah akun |
+
+## Model free vs premium (probe 2026-12-04, akun uji)
+
+Free: `deepseek-v4.1-flash` (upstream `deepseek-v4.1-flash-1017`, text+image,
+420k ctx), `deepseek-v4-flash`, `deepseek-v4.1-flash-600tps`, `glm-5.3-flash`,
+`hy4-flash`, `ling-3.1-flash`, `ling-3.0-flash`, `solar-mini-4`,
+`qwen3.7-flash`, `gpt-oss-20b`.
+
+403 `needs premium credits`: `deepseek-v4-pro`, `kimi-k3.1-pro`, `gpt-6.2-astra`,
+`qwen3.5-35b-darkbloom`, `abliterated-large-v2`,
+`deepseek-v4.1-flash-1017-ultrafast`, `deepseek-v4.1-flash-600tps` gated? (tidak).
+502 `upstream 404`: `ling-3.0-tiny`. Katalog ini statis di `main.go` — tambah id
+begitu ketemu yang baru free.
+
+## systemd (user unit)
+
+```ini
+[Unit]
+Description=free-pi bridge (proxy + dashboard)
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=FP_PORT=8901
+Environment=FP_PUBLIC_BASE=http://localhost:8901/v1
+ExecStart=/path/to/free-pi-bridge/freepi-bridge   # sesuaikan
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now free-pi-bridge
+```
+
+## Test
+
+```bash
+go test ./...
+```
+
+Covers: JWT claim parse, upsert-by-sub, migrasi token legacy, klasifikasi
+401/403/429 vs 5xx vs error jaringan, failover 429→akun berikutnya, failover OFF,
+network error tanpa failover, `/v1/models`, pin `/a/<id>`, accounts API, dashboard tanpa auth.
+
+## Peringatan
+
+free-pi itu ad-supported dan terms-nya membolehkan training atas datamu. Semua
+request lewat bridge ini pergi ke API mereka di bawah consent akunmu sendiri.
+Jangan pakai buat trafik orang lain.
+
+## Batas
+
+- Katalog model statis (vendor tidak punya `/v1/models`).
+- Failover bridge itu *sekuensial* (akun terpilih → urutan registrasi), bukan
+  rotasi/load-balance. Rotasi tetap di router.
+- Streaming diteruskan apa adanya; sekali 200 mulai mengalir, request tidak bisa
+  di-failover lagi (byte sudah dikirim ke client).
+- `usage`/`reasoning_content` ikut dari vendor.
+- Rotasi token = refresh login akun itu di dashboard (service tidak perlu restart).
